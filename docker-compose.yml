@@ -1,0 +1,93 @@
+name: bikeshare-streaming
+
+# docker compose up --build          live feed -> Kafka -> Flink -> dashboard on http://localhost:8000
+# PRODUCER_ARGS="replay /data/sample.jsonl.gz --speed 60" docker compose up --build     replay a capture
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v26.2.8
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=700M
+      - --overprovisioned
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  topics:
+    image: redpandadata/redpanda:v26.2.8
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    # station-status has three partitions keyed by station, so the job has to cope with
+    # per-partition watermarks; the derived topics are small and keep one.
+    # Creating a topic that exists is an error, so on a second `up` the creates are allowed to
+    # fail and the describes decide whether the topics are there.
+    command:
+      - |
+        rpk topic create station-status -p 3 -X brokers=redpanda:9092
+        rpk topic create station-flows station-alerts late-movements -p 1 -X brokers=redpanda:9092
+        for topic in station-status station-flows station-alerts late-movements; do
+          rpk topic describe $$topic -X brokers=redpanda:9092 > /dev/null || exit 1
+        done
+
+  producer:
+    build: ./producer
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+    environment:
+      PRODUCER_ARGS: ${PRODUCER_ARGS:-live}
+    entrypoint: ["/bin/sh", "-c", "exec python producer.py --bootstrap redpanda:9092 $$PRODUCER_ARGS"]
+    volumes:
+      - ./data:/data:ro
+
+  jobmanager:
+    build: ./flink-job
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+    command: standalone-job --job-classname io.github.facewang753.bikeshare.StationJob
+    ports:
+      - "8081:8081"
+    environment:
+      KAFKA_BOOTSTRAP: redpanda:9092
+      WINDOW_MINUTES: ${WINDOW_MINUTES:-5}
+      STOCKOUT_MINUTES: ${STOCKOUT_MINUTES:-10}
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        parallelism.default: 1
+
+  taskmanager:
+    build: ./flink-job
+    depends_on:
+      - jobmanager
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 1
+
+  dashboard:
+    build: ./dashboard
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP: redpanda:9092
+      STATION_INFO_FILE: /data/station_information.json
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data:ro

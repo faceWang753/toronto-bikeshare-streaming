@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bike Share Toronto, live</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root {
+    --ink: #1c2530; --muted: #66717e; --line: #dde2e8; --panel: #ffffff; --page: #f3f5f7;
+    --empty: #c8352b; --low: #e08a2e; --ok: #2f8f6b; --high: #2c6fb3; --full: #3d2f8f; --off: #a3abb5;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--page); }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; height: 100%; }
+  #map { height: 100%; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; padding: 18px 18px 28px; }
+  h1 { font-size: 17px; margin: 0 0 2px; }
+  h2 { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 24px 0 8px; }
+  .status { color: var(--muted); font-size: 12px; }
+  .status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--off); margin-right: 6px; }
+  .status.live .dot { background: var(--ok); }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
+  .tile { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .tile b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .tile span { color: var(--muted); font-size: 12px; }
+  .tile.empty b { color: var(--empty); } .tile.full b { color: var(--full); }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; justify-content: space-between; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+  li .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  li .value { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .tag { display: inline-block; font-size: 11px; font-weight: 600; border-radius: 4px; padding: 0 5px; margin-right: 6px; color: #fff; }
+  .tag.EMPTY { background: var(--empty); } .tag.FULL { background: var(--full); }
+  .none { color: var(--muted); padding: 6px 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 22px; }
+  @media (max-width: 800px) { .layout { grid-template-columns: 1fr; grid-template-rows: 55% 45%; } aside { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<div class="layout">
+  <div id="map"></div>
+  <aside>
+    <h1>Bike Share Toronto, live</h1>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">Connecting…</span></div>
+
+    <div class="tiles">
+      <div class="tile"><b id="t-bikes">–</b><span>bikes available</span></div>
+      <div class="tile"><b id="t-stations">–</b><span>stations in service</span></div>
+      <div class="tile empty"><b id="t-empty">–</b><span>stations with no bikes</span></div>
+      <div class="tile full"><b id="t-full">–</b><span>stations with no free docks</span></div>
+    </div>
+
+    <h2>Empty or full for 10+ minutes <span id="alert-count"></span></h2>
+    <ul id="alerts"></ul>
+
+    <h2>Busiest stations, <span id="window-label">latest 5 minutes</span></h2>
+    <ul id="movers"></ul>
+
+    <h2>Map colours</h2>
+    <div class="legend">
+      <span><i style="background:var(--empty)"></i>no bikes</span>
+      <span><i style="background:var(--low)"></i>few bikes</span>
+      <span><i style="background:var(--ok)"></i>balanced</span>
+      <span><i style="background:var(--high)"></i>few docks</span>
+      <span><i style="background:var(--full)"></i>no docks</span>
+      <span><i style="background:var(--off)"></i>out of service</span>
+    </div>
+
+    <p class="note">Station changes flow from the public GBFS feed through Kafka and a Flink job.
+    Alerts and five-minute flows are computed in event time. This page only renders what is on the topics.</p>
+  </aside>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const map = L.map('map', { preferCanvas: true }).setView([43.66, -79.39], 13);
+// OpenStreetMap's tile servers refuse requests that carry no Referer, which is what a page gets
+// when a proxy in front of it sets a no-referrer policy, so ask for one explicitly.
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin',
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+
+const markers = new Map();
+const text = value => document.createTextNode(value);
+
+function colour(station) {
+  if (!station.in_service) return css('--off');
+  if (station.bikes === 0) return css('--empty');
+  if (station.docks === 0) return css('--full');
+  const share = station.bikes / (station.bikes + station.docks);
+  return share < 0.2 ? css('--low') : share > 0.8 ? css('--high') : css('--ok');
+}
+
+function describe(station) {
+  const box = document.createElement('div');
+  const name = document.createElement('b');
+  name.append(text(station.name));
+  box.append(name, document.createElement('br'),
+    text(`${station.bikes} bikes (${station.ebikes} e-bikes), ${station.docks} free docks`),
+    document.createElement('br'),
+    text(`reported ${new Date(station.last_reported * 1000).toLocaleTimeString()}`));
+  return box;
+}
+
+function draw(station) {
+  if (station.lat == null || station.lon == null) return;
+  let marker = markers.get(station.id);
+  if (!marker) {
+    marker = L.circleMarker([station.lat, station.lon], { radius: 6, weight: 1, color: '#fff', fillOpacity: 0.9 }).addTo(map);
+    markers.set(station.id, marker);
+  }
+  marker.setStyle({ fillColor: colour(station) });
+  marker.bindPopup(() => describe(station));
+}
+
+function duration(ms) {
+  const minutes = Math.max(0, Math.round(ms / 60000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  // A station that stopped reporting weeks ago is still, as far as the feed says, empty.
+  return hours < 48 ? `${hours} h ${minutes % 60} min` : `${Math.floor(hours / 24)} days`;
+}
+
+function list(id, rows, empty) {
+  const ul = document.getElementById(id);
+  ul.replaceChildren();
+  if (!rows.length) {
+    const li = document.createElement('li');
+    li.className = 'none';
+    li.append(text(empty));
+    ul.append(li);
+  }
+  for (const [left, right] of rows) {
+    const li = document.createElement('li');
+    const name = document.createElement('span'); name.className = 'name'; name.append(...left);
+    const value = document.createElement('span'); value.className = 'value'; value.append(text(right));
+    li.append(name, value);
+    ul.append(li);
+  }
+}
+
+function tag(kind) {
+  const span = document.createElement('span');
+  span.className = `tag ${kind}`;
+  span.append(text(kind === 'EMPTY' ? 'no bikes' : 'no docks'));
+  return span;
+}
+
+function render(delta) {
+  delta.stations.forEach(draw);
+  const s = delta.summary;
+  document.getElementById('t-bikes').textContent = s.bikes.toLocaleString();
+  document.getElementById('t-stations').textContent = s.in_service.toLocaleString();
+  document.getElementById('t-empty').textContent = s.empty.toLocaleString();
+  document.getElementById('t-full').textContent = s.full.toLocaleString();
+
+  const now = (s.latest_report || Date.now() / 1000) * 1000;
+  const alerts = delta.alerts.slice().sort((a, b) => a.since - b.since);
+  document.getElementById('alert-count').textContent = alerts.length ? `(${alerts.length})` : '';
+  list('alerts', alerts.slice(0, 40).map(a => [[tag(a.kind), text(a.name)], duration(now - a.since)]),
+       'No station has been empty or full that long.');
+
+  const movers = delta.movers;
+  document.getElementById('window-label').textContent = movers.window_end
+    ? `5 minutes to ${new Date(movers.window_end).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+    : 'latest 5 minutes';
+  list('movers', movers.stations.map(m => [[text(m.name)], `${m.arrivals} in · ${m.departures} out`]),
+       'Waiting for the first window to close.');
+}
+
+function setStatus(live, label) {
+  document.getElementById('status').classList.toggle('live', live);
+  document.getElementById('status-text').textContent = label;
+}
+
+const source = new EventSource('/api/stream');
+source.onmessage = event => {
+  const delta = JSON.parse(event.data);
+  render(delta);
+  const latest = delta.summary.latest_report;
+  setStatus(true, latest ? `Live · latest report ${new Date(latest * 1000).toLocaleTimeString()}` : 'Live · waiting for data');
+};
+source.onerror = () => setStatus(false, 'Connection lost, retrying…');
+</script>
+</body>
+</html>
